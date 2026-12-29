@@ -10991,6 +10991,57 @@ async function githubTreeFileList(apiBase, sha, token) {
     }));
 }
 
+// The two file-list sources hash contents differently: the authenticated
+// git tree gives blob SHAs ('git:...'), jsDelivr gives its own content
+// hash ('jsd:...'). A record written by one source therefore never matches
+// a list from the other, and a naive hash compare would re-download the
+// whole repo (1700 files for xiu-online) just because a token was added
+// or removed between syncs. When the schemes differ, the exact delta
+// comes from GitHub's compare API between the recorded commit and the
+// current one instead.
+function githubBlobScheme(blob) {
+  const text = String(blob || '');
+  const idx = text.indexOf(':');
+  return idx > 0 ? text.slice(0, idx) : '';
+}
+
+async function githubCompareChangedPaths(apiBase, baseSha, headSha, token) {
+  if (!baseSha || !headSha) return null;
+  if (baseSha === headSha) return new Set();
+  try {
+    const data = await githubJson(
+      apiBase + '/compare/' + encodeURIComponent(baseSha) + '...' + encodeURIComponent(headSha),
+      token
+    );
+    if (!data || !Array.isArray(data.files)) return null;
+    // The compare API caps its file list at 300; at the cap the list may
+    // be truncated, so it cannot prove a file unchanged.
+    if (data.files.length >= 300) return null;
+    const changed = new Set();
+    for (const f of data.files) {
+      if (f && f.filename && f.status !== 'removed') changed.add(f.filename);
+    }
+    return changed;
+  } catch {
+    return null;
+  }
+}
+
+// Which listed files actually need transferring. compareChanged is the
+// compare-API delta (a Set) when the recorded hashes use a different
+// scheme than the current list, or null when it is unavailable — then a
+// scheme-mismatched file conservatively counts as changed.
+function githubSyncChangedFiles(files, prevBlobs, actualPaths, compareChanged) {
+  return files.filter(f => {
+    if (!prevBlobs.has(f.path) || !f.blob) return true;
+    if (actualPaths && !actualPaths.has(f.path)) return true; // deleted in the drive → restore it
+    const prev = prevBlobs.get(f.path);
+    if (!prev) return true;
+    if (githubBlobScheme(prev) === githubBlobScheme(f.blob)) return prev !== f.blob;
+    return compareChanged ? compareChanged.has(f.path) : true;
+  });
+}
+
 async function handleGithubSyncPrepare(request, env) {
   const body = await request.json().catch(() => ({}));
   // A saved source supplies repo/branch/token server-side; the browser only
@@ -11104,11 +11155,39 @@ async function handleGithubSyncPrepare(request, env) {
         else if (f && f.path) prevBlobs.set(f.path, f.blob || '');
       }
     }
-    const changedFiles = files.filter(f =>
-      !prevBlobs.has(f.path) || !f.blob || prevBlobs.get(f.path) !== f.blob ||
-      (actualPaths && !actualPaths.has(f.path)) // deleted in the drive → restore it
-    );
+    // Hash-scheme switch (token added/removed since the last sync): the
+    // recorded hashes cannot be compared with this list at all, so get
+    // the exact changed set from the compare API between the recorded
+    // commit and the current one. Without it every file would look
+    // changed and the whole repo would re-download.
+    const schemeMismatch = files.some(f => {
+      const prev = prevBlobs.get(f.path);
+      return !!prev && !!f.blob && githubBlobScheme(prev) !== githubBlobScheme(f.blob);
+    });
+    let compareChanged = null;
+    if (schemeMismatch && record && record.sha) {
+      compareChanged = await githubCompareChangedPaths(apiBase, record.sha, sha, token);
+    }
+    const changedFiles = githubSyncChangedFiles(files, prevBlobs, actualPaths, compareChanged);
     const skippedFiles = files.length - changedFiles.length;
+    if (compareChanged && record && Array.isArray(record.files)) {
+      // Migrate the unchanged files' recorded hashes to the current
+      // scheme now: batch progress merging and finalize both verify
+      // progress by hash equality, and an interrupted sync must resume
+      // from the migrated record instead of re-checking everything.
+      const changedSet = new Set(changedFiles.map(f => f.path));
+      const currentBlob = new Map(files.map(f => [f.path, f.blob || '']));
+      let migrated = false;
+      record.files = record.files.map(f => {
+        const path = typeof f === 'string' ? f : f?.path;
+        if (!path || changedSet.has(path) || !currentBlob.has(path)) return f;
+        migrated = true;
+        return { path, blob: currentBlob.get(path) };
+      });
+      if (migrated) {
+        try { await kvPutJson(env, githubSyncRecordKey(owner, repo), record); } catch {}
+      }
+    }
     // Pre-create the base folder chain (GitHub同步/<owner>/<repo>) inside
     // prepare's roomy query budget, so the first batch call does not have
     // to pay folder-creation costs on top of its file writes.
