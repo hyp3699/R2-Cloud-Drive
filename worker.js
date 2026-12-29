@@ -10992,17 +10992,54 @@ async function githubTreeFileList(apiBase, sha, token) {
 }
 
 // The two file-list sources hash contents differently: the authenticated
-// git tree gives blob SHAs ('git:...'), jsDelivr gives its own content
-// hash ('jsd:...'). A record written by one source therefore never matches
-// a list from the other, and a naive hash compare would re-download the
+// git tree gives blob SHAs ('git:...'), jsDelivr gives base64 SHA-256
+// ('jsd:...'). A record written by one source therefore never matches a
+// list from the other, and a naive hash compare would re-download the
 // whole repo (1700 files for xiu-online) just because a token was added
-// or removed between syncs. When the schemes differ, the exact delta
-// comes from GitHub's compare API between the recorded commit and the
-// current one instead.
+// or removed between syncs. Two defences, so the recorded hashes follow
+// the token automatically:
+//   * every downloaded file records BOTH schemes (blob + altBlob, the
+//     other scheme computed from the downloaded bytes), so switching
+//     token on/off afterwards matches instantly with no re-download;
+//   * a record from before dual hashes existed is migrated on its first
+//     scheme switch via GitHub's compare API between the recorded
+//     commit and the current one, keeping the old hash as altBlob.
 function githubBlobScheme(blob) {
   const text = String(blob || '');
   const idx = text.indexOf(':');
   return idx > 0 ? text.slice(0, idx) : '';
+}
+
+// All content hashes a sync-record entry carries (primary + alternate
+// scheme), empty for legacy path-only entries.
+function githubRecordHashes(entry) {
+  if (!entry || typeof entry === 'string') return [];
+  return [entry.blob || '', entry.altBlob || ''].filter(Boolean);
+}
+
+// The other scheme's hash for downloaded content: git blob SHA-1
+// ('blob <size>\0' + bytes) <-> jsDelivr base64 SHA-256.
+async function githubAltBlob(blob, bytes) {
+  const scheme = githubBlobScheme(blob);
+  try {
+    if (scheme === 'git') {
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      let binary = '';
+      for (let i = 0; i < digest.length; i += 8192) {
+        binary += String.fromCharCode(...digest.subarray(i, i + 8192));
+      }
+      return 'jsd:' + btoa(binary);
+    }
+    if (scheme === 'jsd') {
+      const header = new TextEncoder().encode('blob ' + bytes.byteLength + '\0');
+      const data = new Uint8Array(header.length + bytes.byteLength);
+      data.set(header);
+      data.set(new Uint8Array(bytes), header.length);
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-1', data));
+      return 'git:' + [...digest].map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch {}
+  return '';
 }
 
 async function githubCompareChangedPaths(apiBase, baseSha, headSha, token) {
@@ -11027,17 +11064,22 @@ async function githubCompareChangedPaths(apiBase, baseSha, headSha, token) {
   }
 }
 
-// Which listed files actually need transferring. compareChanged is the
-// compare-API delta (a Set) when the recorded hashes use a different
-// scheme than the current list, or null when it is unavailable — then a
-// scheme-mismatched file conservatively counts as changed.
-function githubSyncChangedFiles(files, prevBlobs, actualPaths, compareChanged) {
+// Which listed files actually need transferring. prevHashes maps each
+// recorded path to its hashes in both schemes; a match in either scheme
+// means unchanged, whichever way the token was switched. compareChanged
+// is the compare-API delta (a Set) for records that only carry the other
+// scheme, or null when it is unavailable — then such a file
+// conservatively counts as changed.
+function githubSyncChangedFiles(files, prevHashes, actualPaths, compareChanged) {
   return files.filter(f => {
-    if (!prevBlobs.has(f.path) || !f.blob) return true;
+    if (!prevHashes.has(f.path) || !f.blob) return true;
     if (actualPaths && !actualPaths.has(f.path)) return true; // deleted in the drive → restore it
-    const prev = prevBlobs.get(f.path);
-    if (!prev) return true;
-    if (githubBlobScheme(prev) === githubBlobScheme(f.blob)) return prev !== f.blob;
+    const prev = prevHashes.get(f.path) || [];
+    if (!prev.length) return true;
+    if (prev.includes(f.blob)) return false;
+    // A recorded hash in the current scheme that differs proves the
+    // content changed; no compare API needed.
+    if (prev.some(h => githubBlobScheme(h) === githubBlobScheme(f.blob))) return true;
     return compareChanged ? compareChanged.has(f.path) : true;
   });
 }
@@ -11148,33 +11190,37 @@ async function handleGithubSyncPrepare(request, env) {
     // the response carries only the delta for the browser to batch through.
     // Legacy records (file paths as plain strings, no hashes) simply make
     // every file count as changed once, then upgrade themselves.
-    const prevBlobs = new Map();
+    const prevHashes = new Map();
     if (record && Array.isArray(record.files)) {
       for (const f of record.files) {
-        if (typeof f === 'string') prevBlobs.set(f, '');
-        else if (f && f.path) prevBlobs.set(f.path, f.blob || '');
+        if (typeof f === 'string') prevHashes.set(f, []);
+        else if (f && f.path) prevHashes.set(f.path, githubRecordHashes(f));
       }
     }
-    // Hash-scheme switch (token added/removed since the last sync): the
-    // recorded hashes cannot be compared with this list at all, so get
-    // the exact changed set from the compare API between the recorded
-    // commit and the current one. Without it every file would look
-    // changed and the whole repo would re-download.
+    // Hash-scheme switch (token added/removed since the last sync) on a
+    // record that only carries the other scheme: those hashes cannot be
+    // compared with this list at all, so get the exact changed set from
+    // the compare API between the recorded commit and the current one.
+    // Without it every file would look changed and the whole repo would
+    // re-download. Records with dual hashes never reach this.
     const schemeMismatch = files.some(f => {
-      const prev = prevBlobs.get(f.path);
-      return !!prev && !!f.blob && githubBlobScheme(prev) !== githubBlobScheme(f.blob);
+      const prev = prevHashes.get(f.path) || [];
+      return !!f.blob && prev.length > 0 && !prev.includes(f.blob) &&
+        !prev.some(h => githubBlobScheme(h) === githubBlobScheme(f.blob));
     });
     let compareChanged = null;
     if (schemeMismatch && record && record.sha) {
       compareChanged = await githubCompareChangedPaths(apiBase, record.sha, sha, token);
     }
-    const changedFiles = githubSyncChangedFiles(files, prevBlobs, actualPaths, compareChanged);
+    const changedFiles = githubSyncChangedFiles(files, prevHashes, actualPaths, compareChanged);
     const skippedFiles = files.length - changedFiles.length;
     if (compareChanged && record && Array.isArray(record.files)) {
       // Migrate the unchanged files' recorded hashes to the current
-      // scheme now: batch progress merging and finalize both verify
-      // progress by hash equality, and an interrupted sync must resume
-      // from the migrated record instead of re-checking everything.
+      // scheme now, keeping the old scheme as altBlob so switching the
+      // token back matches instantly too. Batch progress merging and
+      // finalize both verify progress by hash equality, and an
+      // interrupted sync must resume from the migrated record instead
+      // of re-checking everything.
       const changedSet = new Set(changedFiles.map(f => f.path));
       const currentBlob = new Map(files.map(f => [f.path, f.blob || '']));
       let migrated = false;
@@ -11182,7 +11228,10 @@ async function handleGithubSyncPrepare(request, env) {
         const path = typeof f === 'string' ? f : f?.path;
         if (!path || changedSet.has(path) || !currentBlob.has(path)) return f;
         migrated = true;
-        return { path, blob: currentBlob.get(path) };
+        const blob = currentBlob.get(path);
+        const altBlob = (prevHashes.get(path) || [])
+          .find(h => githubBlobScheme(h) !== githubBlobScheme(blob)) || '';
+        return altBlob ? { path, blob, altBlob } : { path, blob };
       });
       if (migrated) {
         try { await kvPutJson(env, githubSyncRecordKey(owner, repo), record); } catch {}
@@ -11223,6 +11272,13 @@ async function handleGithubSyncBatch(request, env) {
     : [];
   if (!wanted.length) return jsonResponse({ ok: false, error: '没有要同步的文件' }, 400);
   const allowed = new Map((session.files || []).map(f => [f.path, f.size || 0]));
+  const blobByPath = new Map((session.files || []).map(f => [f.path, f.blob || '']));
+  // Alternate-scheme hash computed from each downloaded file's bytes, so
+  // the record carries both schemes and a later token switch matches
+  // without re-downloading. Streamed large files have no buffered bytes
+  // to hash; they keep only the listing scheme (compare API covers a
+  // scheme switch for them).
+  const altByPath = new Map();
   // Shared for the whole batch call: folders confirmed once are not
   // re-queried for every file (the free plan allows 50 D1 queries per call).
   const folderCache = new Set();
@@ -11293,6 +11349,7 @@ async function handleGithubSyncBatch(request, env) {
         const bytes = await res.arrayBuffer();
         object = await R2.put(storageKey, bytes, { httpMetadata: { contentType: mime } });
         writtenSize = bytes.byteLength;
+        altByPath.set(repoPath, await githubAltBlob(blobByPath.get(repoPath) || '', bytes));
       }
       const overLimit = await enforceMainCapacityAfterPut(env, R2, storageKey, writtenSize || object?.size);
       if (overLimit) throw overLimit;
@@ -11329,7 +11386,6 @@ async function handleGithubSyncBatch(request, env) {
   const succeeded = results.filter(r => r.ok).map(r => r.path);
   if (succeeded.length) {
     try {
-      const blobByPath = new Map((session.files || []).map(f => [f.path, f.blob || '']));
       const recordKey = githubSyncRecordKey(session.owner, session.repo);
       let record = await kvGetJson(env, recordKey);
       // A record written for a differently-cased folder belongs to that
@@ -11341,11 +11397,24 @@ async function handleGithubSyncBatch(request, env) {
       };
       const merged = new Map();
       for (const f of (record.files || [])) {
-        if (typeof f === 'string') merged.set(f, '');
-        else if (f && f.path) merged.set(f.path, f.blob || '');
+        if (typeof f === 'string') merged.set(f, { blob: '' });
+        else if (f && f.path) {
+          merged.set(f.path, f.altBlob ? { blob: f.blob || '', altBlob: f.altBlob } : { blob: f.blob || '' });
+        }
       }
-      for (const p of succeeded) merged.set(p, blobByPath.get(p) || '');
-      record.files = [...merged.entries()].map(([path, blob]) => ({ path, blob }));
+      for (const p of succeeded) {
+        const blob = blobByPath.get(p) || '';
+        const prevHashes = githubRecordHashes(merged.get(p));
+        // Keep the previous alternate hash only when the content is the
+        // same file re-downloaded (e.g. restored after deletion); for
+        // changed content it would be a stale hash of the old bytes.
+        const altBlob = altByPath.get(p) ||
+          (prevHashes.includes(blob)
+            ? prevHashes.find(h => githubBlobScheme(h) !== githubBlobScheme(blob)) || ''
+            : '');
+        merged.set(p, altBlob ? { blob, altBlob } : { blob });
+      }
+      record.files = [...merged.entries()].map(([path, entry]) => ({ path, ...entry }));
       record.targetDir = session.targetDir;
       await kvPutJson(env, recordKey, record);
     } catch {
@@ -11406,15 +11475,26 @@ async function handleGithubSyncFinalize(request, env, ctx) {
   const progress = new Map();
   if (previous && Array.isArray(previous.files)) {
     for (const f of previous.files) {
-      if (typeof f === 'string') progress.set(f, '');
-      else if (f && f.path) progress.set(f.path, f.blob || '');
+      if (typeof f === 'string') progress.set(f, []);
+      else if (f && f.path) progress.set(f.path, githubRecordHashes(f));
     }
   }
   let allOk = true;
   const recordFiles = (session.files || []).map(f => {
-    const ok = f.blob ? progress.get(f.path) === f.blob : progress.has(f.path);
+    const hashes = progress.get(f.path) || [];
+    // Either scheme matching proves the file landed: a skipped file
+    // whose record still carries the other scheme as primary (token
+    // switched, dual hashes present) counts as synced, and the new
+    // record normalizes primary to the current scheme, keeping the
+    // other as altBlob for the next switch back.
+    const ok = f.blob ? hashes.includes(f.blob) : progress.has(f.path);
     if (!ok) allOk = false;
-    return { path: f.path, blob: ok ? (f.blob || '') : '' };
+    const altBlob = ok
+      ? hashes.find(h => githubBlobScheme(h) !== githubBlobScheme(f.blob)) || ''
+      : '';
+    const entry = { path: f.path, blob: ok ? (f.blob || '') : '' };
+    if (altBlob) entry.altBlob = altBlob;
+    return entry;
   });
   const record = {
     owner: session.owner,
