@@ -5285,9 +5285,10 @@ async function removeGithubSource(id) {
   }
 }
 
-// Syncs one saved source; updates its row status as it goes.
-// Returns { state: 'synced' | 'uptodate' | 'failed', message }.
-async function runGithubSyncForSource(source, onFileProgress) {
+// One prepare/batch/finalize round for a saved source.
+// Returns { state: 'synced' | 'uptodate' | 'failed', message,
+// pendingDeletes, deleted }.
+async function runGithubSyncOnce(source, onFileProgress) {
   const label = source.owner + '/' + source.repo;
   ghSetSourceStatus(source.id, '正在检查更新…');
   const prepRes = await fetch('/api/github-sync/prepare', {
@@ -5388,10 +5389,38 @@ async function runGithubSyncForSource(source, onFileProgress) {
   let text = '同步完成 · ' + fin.fileCount + ' 个文件 · commit ' + String(fin.sha || '').slice(0, 7);
   if (prep.skippedFiles) text += ' · 跳过 ' + prep.skippedFiles + ' 个未变化文件';
   if (fin.deleted) text += ' · 清理 ' + fin.deleted + ' 个已删除文件';
-  if (fin.pendingDeletes) text += ' · 另有 ' + fin.pendingDeletes + ' 个旧文件将在下次同步清理';
   if (failures.length) text += ' · ' + failures.length + ' 个失败，可再次同步重试';
   ghSetSourceStatus(source.id, text);
-  return { state: 'synced', message: label + ' ' + text };
+  return {
+    state: 'synced', message: label + ' ' + text,
+    pendingDeletes: fin.pendingDeletes || 0, deleted: fin.deleted || 0
+  };
+}
+
+// Syncs one saved source; updates its row status as it goes. Finalize
+// cleans up upstream-deleted files only a few per call (free-plan query
+// budget), so loop whole rounds until the deletion queue is empty —
+// one user-visible sync must leave the drive mirroring the repo, not
+// strand old files until some later sync.
+async function runGithubSyncForSource(source, onFileProgress) {
+  let result = await runGithubSyncOnce(source, onFileProgress);
+  let rounds = 0;
+  while (result.state === 'synced' && result.pendingDeletes > 0 && rounds < 100) {
+    rounds++;
+    const before = result.pendingDeletes;
+    ghSetSourceStatus(source.id, '正在清理已删除的旧文件，还剩 ' + before + ' 个…');
+    result = await runGithubSyncOnce(source, onFileProgress);
+    // Deletions not making progress (e.g. storage errors): stop looping
+    // and report instead of hammering the same failing cleanup.
+    if (result.state === 'synced' && result.pendingDeletes >= before) break;
+  }
+  if (result.state === 'synced' && result.pendingDeletes > 0) {
+    result = {
+      ...result, state: 'failed',
+      message: result.message + ' · 另有 ' + result.pendingDeletes + ' 个旧文件未清理完，再次同步会继续'
+    };
+  }
+  return result;
 }
 
 function ghSyncSetBusy(busy) {
@@ -11017,12 +11046,13 @@ function githubRecordHashes(entry) {
   return [entry.blob || '', entry.altBlob || ''].filter(Boolean);
 }
 
-// The other scheme's hash for downloaded content: git blob SHA-1
-// ('blob <size>\0' + bytes) <-> jsDelivr base64 SHA-256.
-async function githubAltBlob(blob, bytes) {
-  const scheme = githubBlobScheme(blob);
+// Content hash in one scheme: git blob SHA-1 ('blob <size>\0' + bytes)
+// or jsDelivr base64 SHA-256. Used both to verify downloaded bytes
+// against the listing hash (a corrupt or truncated download must never
+// be recorded as synced) and to derive the other scheme's hash.
+async function githubContentBlob(scheme, bytes) {
   try {
-    if (scheme === 'git') {
+    if (scheme === 'jsd') {
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
       let binary = '';
       for (let i = 0; i < digest.length; i += 8192) {
@@ -11030,7 +11060,7 @@ async function githubAltBlob(blob, bytes) {
       }
       return 'jsd:' + btoa(binary);
     }
-    if (scheme === 'jsd') {
+    if (scheme === 'git') {
       const header = new TextEncoder().encode('blob ' + bytes.byteLength + '\0');
       const data = new Uint8Array(header.length + bytes.byteLength);
       data.set(header);
@@ -11039,6 +11069,13 @@ async function githubAltBlob(blob, bytes) {
       return 'git:' + [...digest].map(b => b.toString(16).padStart(2, '0')).join('');
     }
   } catch {}
+  return '';
+}
+
+async function githubAltBlob(blob, bytes) {
+  const scheme = githubBlobScheme(blob);
+  if (scheme === 'git') return githubContentBlob('jsd', bytes);
+  if (scheme === 'jsd') return githubContentBlob('git', bytes);
   return '';
 }
 
@@ -11347,9 +11384,19 @@ async function handleGithubSyncBatch(request, env) {
           if (!res.ok) throw new Error('下载失败 HTTP ' + res.status);
         }
         const bytes = await res.arrayBuffer();
+        // Verify before writing: the listing hash must match the bytes
+        // actually downloaded, otherwise a truncated/corrupt response
+        // would be stored and recorded as synced forever.
+        const listingBlob = blobByPath.get(repoPath) || '';
+        if (listingBlob) {
+          const actualBlob = await githubContentBlob(githubBlobScheme(listingBlob), bytes);
+          if (actualBlob !== listingBlob) throw new Error('下载内容校验失败，稍后重试');
+          altByPath.set(repoPath, await githubAltBlob(listingBlob, bytes));
+        } else if (expectedSize && bytes.byteLength !== expectedSize) {
+          throw new Error('下载内容校验失败，稍后重试');
+        }
         object = await R2.put(storageKey, bytes, { httpMetadata: { contentType: mime } });
         writtenSize = bytes.byteLength;
-        altByPath.set(repoPath, await githubAltBlob(blobByPath.get(repoPath) || '', bytes));
       }
       const overLimit = await enforceMainCapacityAfterPut(env, R2, storageKey, writtenSize || object?.size);
       if (overLimit) throw overLimit;
